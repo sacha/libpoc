@@ -67,6 +67,11 @@ typedef struct {
                            uint32_t group_id, void *ud);
     void (*on_ptt_end)(poc_server_t *srv, uint32_t user_id,
                        uint32_t group_id, void *ud);
+    /* Fires on the I/O thread before END is sent, so a courtesy tone
+     * can still be played. It may call poc_server_inject_audio_to.
+     * It must not block or wait on the application. NULL skips it. */
+    void (*on_ptt_ending)(poc_server_t *srv, uint32_t user_id,
+                          uint32_t group_id, void *ud);
     void (*on_ptt_preempted)(poc_server_t *srv, uint32_t old_user_id,
                              uint32_t new_user_id, uint32_t group_id, void *ud);
 
@@ -138,6 +143,17 @@ int  poc_server_send_sos(poc_server_t *srv, uint32_t user_id,
 int  poc_server_inject_audio(poc_server_t *srv, uint32_t group_id,
                              uint32_t virtual_user_id,
                              const int16_t *pcm, int n_samples);
+/* Same UDP packet as poc_server_inject_audio. dest_user_ids NULL sends
+ * to every client in the group and keeps the late-joiner replay. A list
+ * sends only to those user ids and does not enter the replay ring.
+ * The radio packet format is unchanged. */
+int  poc_server_inject_audio_to(poc_server_t *srv, uint32_t group_id,
+                                uint32_t virtual_user_id,
+                                const int16_t *pcm, int n_samples,
+                                const uint32_t *dest_user_ids, int n_dest);
+/* Broadcast END and, when this user still holds libpoc's floor, clear it. */
+int  poc_server_release_floor(poc_server_t *srv, uint32_t group_id,
+                              uint32_t user_id);
 
 /* Virtual PTT — send start/end notifications as a virtual user.
  * Use with inject_audio to bridge external audio sources. */

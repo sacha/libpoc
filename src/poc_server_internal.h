@@ -125,8 +125,10 @@ struct poc_server {
     char                tls_cert_path[256];
     char                tls_key_path[256];
 
-    /* Audio codec (I/O thread — decode incoming, encode injected) */
+    /* Audio codec. The I/O thread decodes and may also inject a courtesy
+     * tail. pocd's main thread injects bridged voice. audio_mu covers both. */
     poc_codec_t        *codec;
+    pthread_mutex_t     audio_mu;
     uint16_t            inject_seq;  /* UDP sequence for injected audio */
 
     /* I/O thread */

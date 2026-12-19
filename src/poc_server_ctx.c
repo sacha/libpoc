@@ -459,6 +459,9 @@ static void srv_handle_start_ptt(poc_server_t *srv, srv_client_t *cl, int cl_idx
                        cl->account, cl->priority, holder->account, holder->priority,
                        cl->active_group);
 
+            if (srv->cb.on_ptt_ending)
+                srv->cb.on_ptt_ending(srv, holder->user_id, cl->active_group, srv->cb.userdata);
+
             /* Send END_PTT to old holder */
             uint8_t end_notify[8];
             int eoff = 0;
@@ -538,6 +541,9 @@ static void srv_handle_end_ptt(poc_server_t *srv, srv_client_t *cl, int cl_idx)
         srv->groups[gidx].floor_holder = -1;
         poc_log_at(POC_LOG_INFO, "srv: %s released PTT on group %u", cl->account, cl->active_group);
     }
+
+    if (srv->cb.on_ptt_ending)
+        srv->cb.on_ptt_ending(srv, cl->user_id, cl->active_group, srv->cb.userdata);
 
     uint8_t notify[8];
     int off = 0;
@@ -950,8 +956,10 @@ static void srv_handle_udp(poc_server_t *srv)
             const uint8_t *encoded = pkt + POC_UDP_HDR_LEN;
             int enc_len = n - POC_UDP_HDR_LEN;
             int16_t pcm[POC_CODEC_MAX_FRAME_SAMPLES];
+            pthread_mutex_lock(&srv->audio_mu);
             int decoded = poc_codec_decode(srv->codec, encoded, enc_len,
                                            pcm, POC_CODEC_MAX_FRAME_SAMPLES);
+            pthread_mutex_unlock(&srv->audio_mu);
             if (decoded > 0) {
                 decode_ok++;
                 poc_event_t evt = { .type = POC_EVT_AUDIO };
@@ -1123,6 +1131,10 @@ static void *srv_io_thread(void *arg)
                 poc_log_at(POC_LOG_WARNING, "srv: floor timeout on group %u — releasing %s",
                            srv->groups[g].id, cl->account);
                 srv->groups[g].floor_holder = -1;
+                if (srv->cb.on_ptt_ending)
+                    srv->cb.on_ptt_ending(srv, cl->user_id, srv->groups[g].id, srv->cb.userdata);
+                if (srv->cb.on_ptt_end)
+                    srv->cb.on_ptt_end(srv, cl->user_id, srv->groups[g].id, srv->cb.userdata);
                 /* Notify group */
                 uint8_t notify[8] = {0};
                 notify[1] = POC_NOTIFY_END_PTT_PRI;
@@ -1180,8 +1192,14 @@ poc_server_t *poc_server_create(const poc_server_config_t *cfg,
         snprintf(srv->tls_key_path, sizeof(srv->tls_key_path), "%s", cfg->tls_key_path);
 
     /* Audio codec — Opus SWB, hardcoded (only supported codec) */
+    pthread_mutex_init(&srv->audio_mu, NULL);
     srv->codec = poc_codec_create();
-    if (!srv->codec) { free(srv); return NULL; }
+    if (!srv->codec) {
+        pthread_mutex_destroy(&srv->audio_mu);
+        free(srv->clients); free(srv->users); free(srv->groups);
+        free(srv);
+        return NULL;
+    }
 
     if (cb) srv->cb = *cb;
     return srv;
@@ -1192,6 +1210,7 @@ void poc_server_destroy(poc_server_t *srv)
     if (!srv) return;
     poc_server_stop(srv);
     poc_codec_destroy(srv->codec);
+    pthread_mutex_destroy(&srv->audio_mu);
     if (srv->ssl_ctx) { SSL_CTX_free(srv->ssl_ctx); srv->ssl_ctx = NULL; }
     /* Free group member arrays */
     for (int i = 0; i < srv->group_count; i++) {
@@ -1443,17 +1462,38 @@ int poc_server_poll(poc_server_t *srv, int timeout_ms)
 
 /* ── Audio injection + virtual PTT ─────────────────────────────── */
 
+static int dest_listed(const uint32_t *ids, int n, uint32_t user_id)
+{
+    for (int i = 0; i < n; i++)
+        if (ids[i] == user_id) return 1;
+    return 0;
+}
+
 int poc_server_inject_audio(poc_server_t *srv, uint32_t group_id,
                             uint32_t virtual_user_id,
                             const int16_t *pcm, int n_samples)
 {
+    return poc_server_inject_audio_to(srv, group_id, virtual_user_id, pcm, n_samples, NULL, 0);
+}
+
+int poc_server_inject_audio_to(poc_server_t *srv, uint32_t group_id,
+                               uint32_t virtual_user_id,
+                               const int16_t *pcm, int n_samples,
+                               const uint32_t *dest_user_ids, int n_dest)
+{
     if (!srv || !pcm || n_samples <= 0) return POC_ERR;
+    if (dest_user_ids && n_dest <= 0) return POC_OK;
+
+    pthread_mutex_lock(&srv->audio_mu);
 
     /* Encode PCM → codec */
     uint8_t encoded[POC_CODEC_MAX_ENCODED_SIZE];
     int enc_len = poc_codec_encode(srv->codec, pcm, n_samples,
                                    encoded, sizeof(encoded));
-    if (enc_len <= 0) return POC_ERR;
+    if (enc_len <= 0) {
+        pthread_mutex_unlock(&srv->audio_mu);
+        return POC_ERR;
+    }
 
     /* Build UDP packet: [seq(2)][sender(4)][pad(1)][type(1)][payload] */
     uint8_t pkt[POC_UDP_HDR_LEN + POC_CODEC_MAX_ENCODED_SIZE];
@@ -1464,15 +1504,14 @@ int poc_server_inject_audio(poc_server_t *srv, uint32_t group_id,
     memcpy(pkt + POC_UDP_HDR_LEN, encoded, enc_len);
     int pkt_len = POC_UDP_HDR_LEN + enc_len;
 
-    /* Stash the wire packet in the group's replay ring before sending
-     * — late joiners (e.g. iOS waking via APNs) will get a catch-up
-     * burst when their first UDP punch arrives. */
-    {
+    /* A full-group inject is voice. A filtered inject is a courtesy
+     * tail and must not become the late-joiner replay. */
+    if (!dest_user_ids) {
         int gidx = srv_find_group_idx(srv, group_id);
         if (gidx >= 0) srv_replay_push(&srv->groups[gidx], pkt, pkt_len);
     }
 
-    /* Send to all clients in the group */
+    /* Send to clients in the group, optionally only the listed radios. */
     int eligible = 0, sent = 0, no_udp = 0, wrong_group = 0, offline = 0;
     int send_errs = 0;
     /* Capture the first eligible client's address for the periodic log. */
@@ -1482,6 +1521,7 @@ int poc_server_inject_audio(poc_server_t *srv, uint32_t group_id,
         srv_client_t *c = &srv->clients[i];
         if (c->state != SRV_CLIENT_ONLINE) { offline++; continue; }
         if (c->active_group != group_id)   { wrong_group++; continue; }
+        if (dest_user_ids && !dest_listed(dest_user_ids, n_dest, c->user_id)) continue;
         eligible++;
         if (!c->has_udp_addr)              { no_udp++; continue; }
         if (!first_dest[0]) {
@@ -1510,7 +1550,22 @@ int poc_server_inject_audio(poc_server_t *srv, uint32_t group_id,
                    "srv: inject_audio #%d sendto errors=%d errno=%d (%s)",
                    inject_count, send_errs, errno, strerror(errno));
     }
+    pthread_mutex_unlock(&srv->audio_mu);
     return POC_OK;
+}
+
+int poc_server_release_floor(poc_server_t *srv, uint32_t group_id, uint32_t user_id)
+{
+    if (!srv) return POC_ERR;
+    int gidx = srv_find_group_idx(srv, group_id);
+    if (gidx >= 0) {
+        int holder = srv->groups[gidx].floor_holder;
+        if (holder >= 0 && holder < srv->client_count &&
+            srv->clients[holder].user_id == user_id) {
+            srv->groups[gidx].floor_holder = -1;
+        }
+    }
+    return poc_server_end_ptt_for(srv, group_id, user_id);
 }
 
 int poc_server_start_ptt_for(poc_server_t *srv, uint32_t group_id,
